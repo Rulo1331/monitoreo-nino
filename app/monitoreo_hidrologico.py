@@ -2,6 +2,8 @@
 Pestaña "Monitoreo Hidrológico" del dashboard El Niño — nivel y caudal de estaciones SENAMHI.
 
 Origen: Node-RED (Raspberry) → BigQuery (tabla senamhi_hidrologia y sus vistas v_senamhi_hidrologia*).
+También incluye sensores propios de El Rocío que escriben en la misma tabla (p. ej. EL INCA - CHAO,
+Node-RED de la nube vía TTN): se guardan en su unidad base (m) y se muestran en la unidad de ESCALA_VISUAL.
 Usa BQ_PROYECTO y BQ_DATASET del entorno (los coloca streamlit_app.py desde los secrets).
 
 Uso en streamlit_app.py:
@@ -47,6 +49,13 @@ DEPTOS_NO_MARCADOS = {"LORETO"}
 ORDEN_ALERTA = {"ROJO": 0, "NARANJA": 1, "AMARILLO": 2, "NORMAL": 3, "SIN_UMBRAL": 4}
 ETIQUETA_ALERTA = {"ROJO": "🔴 Rojo", "NARANJA": "🟠 Naranja", "AMARILLO": "🟡 Amarillo",
                    "NORMAL": "🟢 Normal", "SIN_UMBRAL": "⚪ Sin umbral"}
+# Sensores propios de El Rocío. Se guarda toda lectura en la tabla y aquí (y en la vista
+# fen_7_v_senamhi_hidrologia, CTE "rangos") se descartan las que caen fuera del rango físico.
+# cod_estacion → (mínimo, máximo) exclusivos, en la unidad guardada. Mantener igual que la vista.
+RANGOS_VALIDOS = {"EL INCA - CHAO": (0.0, 4.979)}     # m; 4,979 = distancia 0 (falla), negativo = eco perdido
+# Estaciones que se muestran en otra unidad (la alerta se calcula antes, en la unidad guardada).
+# cod_estacion → (unidad guardada, unidad mostrada, factor)
+ESCALA_VISUAL = {"EL INCA - CHAO": ("m", "cm", 100)}
 COLUMNAS = ["cod_estacion", "estacion", "rio", "departamento", "variable", "unidad", "fecha_hora", "valor",
             "umbral_amarillo", "umbral_naranja", "umbral_rojo"]
 
@@ -76,6 +85,31 @@ def _limpiar(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+def _filtrar_rangos(df: pd.DataFrame) -> pd.DataFrame:
+    """Quita las lecturas de sensores propios fuera de su rango válido (mismo criterio que la vista)."""
+    if df.empty or not RANGOS_VALIDOS:
+        return df
+    valor = pd.to_numeric(df["valor"], errors="coerce")
+    minimo = df["cod_estacion"].map({k: v[0] for k, v in RANGOS_VALIDOS.items()})
+    maximo = df["cod_estacion"].map({k: v[1] for k, v in RANGOS_VALIDOS.items()})
+    return df[minimo.isna() | ((valor > minimo) & (valor < maximo))]
+
+
+def _a_vista(df: pd.DataFrame) -> pd.DataFrame:
+    """Copia con valor y umbrales en la unidad de visualización (p. ej. EL INCA - CHAO en cm).
+    No cambia el nivel de alerta ni el % del umbral, que no dependen de la escala."""
+    if df.empty or not ESCALA_VISUAL:
+        return df
+    df = df.copy()
+    for cod, (base, mostrada, factor) in ESCALA_VISUAL.items():
+        m = (df["cod_estacion"] == cod) & (df["unidad"] == base)
+        if m.any():
+            for c in ["valor", "umbral_amarillo", "umbral_naranja", "umbral_rojo"]:
+                df.loc[m, c] = df.loc[m, c] * factor
+            df.loc[m, "unidad"] = mostrada
+    return df
+
+
 def _num(v):
     """Formato de umbrales: sin decimales para caudales grandes, con 2 para niveles en m.s.n.m."""
     return f"{v:,.0f}" if abs(v) >= 1000 or float(v).is_integer() else f"{v:,.2f}"
@@ -98,8 +132,8 @@ def cargar(proyecto: str, dataset: str, dias: int, _cliente_fn=None):
         hist = cliente.query(
             f"SELECT {cols} FROM `{proyecto}.{dataset}.{VISTA}` "
             f"WHERE fecha_hora >= DATETIME_SUB(CURRENT_DATETIME('{TZ}'), INTERVAL @dias DAY)", job_config=cfg).result()
-        ult = _limpiar(pd.DataFrame([dict(f.items()) for f in ult]))
-        hist = _limpiar(pd.DataFrame([dict(f.items()) for f in hist]))
+        ult = _limpiar(_filtrar_rangos(pd.DataFrame([dict(f.items()) for f in ult])))
+        hist = _limpiar(_filtrar_rangos(pd.DataFrame([dict(f.items()) for f in hist])))
         return ult, hist, "vistas", None
     except Exception as e_sql:
         motivo_sql = f"{type(e_sql).__name__}: {str(e_sql)[:160]}"
@@ -111,7 +145,7 @@ def cargar(proyecto: str, dataset: str, dias: int, _cliente_fn=None):
         df = pd.DataFrame([dict(f.items()) for f in cliente.list_rows(tabla, selected_fields=campos)])
         if df.empty:
             return df, df, "tabla", None
-        df = (df.sort_values("consultado_utc")
+        df = (_filtrar_rangos(df).sort_values("consultado_utc")
                 .drop_duplicates(["cod_estacion", "variable", "fecha_hora"], keep="last"))
         df = _limpiar(df).sort_values("fecha_hora")
         ult = df.groupby(["cod_estacion", "variable"]).tail(1)
@@ -159,6 +193,7 @@ def _tabla_estado(ult, hist):
 
 # ------------------------------------------------------------------ secciones
 def _estado(t):
+    t = _a_vista(t)
     alertas = t[t["nivel_alerta"].isin(["AMARILLO", "NARANJA", "ROJO"])]
     caidas = t[~t["al_dia"]]
     con_umbral = t[t["nivel_alerta"] != "SIN_UMBRAL"]
@@ -184,7 +219,7 @@ def _estado(t):
                      f"<div style='font-size:12px'>{detalle}</div></div>", unsafe_allow_html=True)
 
     if len(alertas):
-        st.warning("En alerta según los umbrales de SENAMHI: " + "; ".join(
+        st.warning("En alerta: " + "; ".join(
             f"**{r.estacion}** ({r.rio.title()}) {VARIABLES.get(r.variable, r.variable).lower()} {r.valor:,.2f} {r.unidad} "
             f"→ {ETIQUETA_ALERTA[r.nivel_alerta]}{' por nivel bajo (estiaje)' if r.estiaje else ''}"
             for r in alertas.itertuples()))
@@ -220,6 +255,7 @@ def _hidrograma(ult, hist, dias):
 
     s = hist[(hist["cod_estacion"] == cod) & (hist["variable"] == var)
              & (hist["fecha_hora"] >= _ahora() - pd.Timedelta(days=dias))].sort_values("fecha_hora")
+    s = _a_vista(s)
     if s.empty:
         st.info("Esta estación no tiene datos en el período elegido. Prueba con un período más largo.")
         return None
@@ -248,7 +284,7 @@ def _hidrograma(ult, hist, dias):
         ref = umbrales.get("Amarillo", min(umbrales.values()))
         mostrar = st.toggle("Mostrar umbrales de alerta", value=s["valor"].max() >= 0.3 * ref, key=f"hidro_umb_{cod}_{var}")
         if not mostrar:
-            st.caption("Umbrales SENAMHI: " + " · ".join(f"{n} {_num(v)} {unidad}" for n, v in umbrales.items())
+            st.caption("Umbrales de alerta: " + " · ".join(f"{n} {_num(v)} {unidad}" for n, v in umbrales.items())
                        + f". El valor actual es el {ult_f['valor'] / ref * 100:.0f} % del amarillo.")
     else:
         mostrar = False
@@ -281,7 +317,15 @@ def _hidrograma(ult, hist, dias):
 
 def _comparacion(ult, hist, dias, cod_sel, var):
     cand = ult[ult["variable"] == var].drop_duplicates("cod_estacion")
+    # Solo estaciones con la misma unidad que la elegida (p. ej. niveles en m frente a m.s.n.m. de Borja):
+    # mezclar unidades en un mismo eje confunde. Se compara en la unidad guardada (m), no en la de visualización.
+    unidad = ult.loc[(ult["cod_estacion"] == cod_sel) & (ult["variable"] == var), "unidad"].dropna()
+    unidad = unidad.iloc[0] if len(unidad) else None
+    if unidad is not None:
+        cand = cand[cand["unidad"] == unidad]
     if len(cand) < 2:
+        if unidad is not None and (ult["variable"] == var).sum() > 1:
+            st.caption(f"No hay otras estaciones con {VARIABLES[var].lower()} en {unidad} para comparar.")
         return
     etq = dict(zip(cand["cod_estacion"], cand.apply(_etiqueta, axis=1)))
     rio = ult.loc[ult["cod_estacion"] == cod_sel, "rio"].iloc[0]
@@ -291,14 +335,15 @@ def _comparacion(ult, hist, dias, cod_sel, var):
 
     st.markdown(f"**Comparar estaciones · {VARIABLES[var].lower()}**")
     c1, c2 = st.columns([4, 1])
-    elegidas = c1.multiselect("Estaciones a comparar", list(etq), default=defecto, format_func=etq.get, key=f"hidro_comp_{var}")
+    elegidas = c1.multiselect("Estaciones a comparar", list(etq), default=defecto, format_func=etq.get,
+                              key=f"hidro_comp_{var}_{unidad}")
     log = c2.toggle("Escala logarítmica", key=f"hidro_log_{var}", help="Útil cuando los caudales son de órdenes muy distintos.")
     if not elegidas:
         st.caption("Elige al menos una estación.")
         return
     d = hist[hist["cod_estacion"].isin(elegidas) & (hist["variable"] == var)
              & (hist["fecha_hora"] >= _ahora() - pd.Timedelta(days=dias))]
-    unidad = d["unidad"].dropna().iloc[0] if d["unidad"].notna().any() else ""
+    unidad = unidad or ""
     fig = go.Figure()
     for i, c in enumerate(elegidas):
         g = d[d["cod_estacion"] == c].sort_values("fecha_hora")
@@ -315,7 +360,8 @@ def _comparacion(ult, hist, dias, cod_sel, var):
 # ------------------------------------------------------------------ pestaña
 def render_monitoreo_hidrologico(cliente_fn=None):
     proyecto, dataset = _destino()
-    st.markdown("**Nivel y caudal de los ríos del norte del Perú** · estaciones SENAMHI, recolectadas por Node-RED cada hora")
+    st.markdown("**Nivel y caudal de los ríos del norte del Perú** · estaciones SENAMHI, recolectadas por Node-RED cada hora, "
+                "y sensores propios de El Rocío")
 
     c1, c2, c3 = st.columns([1.3, 3, 0.8])
     periodo = c1.selectbox("Período", list(PERIODOS), index=2, key="hidro_periodo")
@@ -350,4 +396,4 @@ def render_monitoreo_hidrologico(cliente_fn=None):
         _comparacion(ult, hist, dias, *elegido)
 
     st.caption("Fuente: SENAMHI, monitoreo hidrológico en tiempo casi real, sin control de calidad y sujeto a revisión. "
-               "Horas en hora de Perú." + ("" if modo == "vistas" else f" Lectura directa de la {modo}."))
+               "Estación EL ROCIO: sensor propio de El Rocío (umbral interno). Horas en hora de Perú." + ("" if modo == "vistas" else f" Lectura directa de la {modo}."))
