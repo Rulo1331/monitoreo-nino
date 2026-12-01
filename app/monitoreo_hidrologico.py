@@ -56,6 +56,10 @@ RANGOS_VALIDOS = {"EL INCA - CHAO": (0.0, 4.979)}     # m; 4,979 = distancia 0 (
 # Estaciones que se muestran en otra unidad (la alerta se calcula antes, en la unidad guardada).
 # cod_estacion → (unidad guardada, unidad mostrada, factor)
 ESCALA_VISUAL = {"EL INCA - CHAO": ("m", "cm", 100)}
+# Estaciones fijadas: panel propio arriba de la pestaña (sin importar el filtro de departamento)
+# y primera fila de la tabla de estado, aunque su nivel sea bajo.
+ESTACIONES_FIJAS = ["EL INCA - CHAO"]
+COLOR_ALERTA = {"ROJO": ROJO, "NARANJA": AMBAR, "AMARILLO": "#F2D35B", "NORMAL": "#5FD3BC", "SIN_UMBRAL": GRIS}
 COLUMNAS = ["cod_estacion", "estacion", "rio", "departamento", "variable", "unidad", "fecha_hora", "valor",
             "umbral_amarillo", "umbral_naranja", "umbral_rojo"]
 
@@ -188,10 +192,71 @@ def _tabla_estado(ult, hist):
     # El % del amarillo solo tiene sentido en umbrales de crecida (en estiaje la alerta es por debajo)
     t["pct_amarillo"] = (t["valor"] / t["umbral_amarillo"] * 100).where((t["umbral_amarillo"] > 0) & ~t["estiaje"])
     t["orden"] = t["nivel_alerta"].map(ORDEN_ALERTA).fillna(9)
-    return t.sort_values(["orden", "pct_amarillo", "estacion"], ascending=[True, False, True])
+    t["fija"] = t["cod_estacion"].isin(ESTACIONES_FIJAS)
+    return t.sort_values(["fija", "orden", "pct_amarillo", "estacion"], ascending=[False, True, False, True])
 
 
 # ------------------------------------------------------------------ secciones
+def _panel_fijas(ult, hist):
+    """Panel siempre visible de las estaciones fijadas (sensores propios): nivel actual, cambio en 24 h,
+    alerta, % del umbral y las últimas 48 h. Usa todos los datos, sin el filtro de departamento."""
+    for cod in ESTACIONES_FIJAS:
+        u = ult[ult["cod_estacion"] == cod]
+        if u.empty:
+            st.caption(f"📌 {cod}: todavía no hay lecturas válidas en BigQuery.")
+            continue
+        f = _a_vista(_tabla_estado(u, hist[hist["cod_estacion"] == cod])).iloc[0]
+        s = _a_vista(hist[(hist["cod_estacion"] == cod) & (hist["variable"] == f["variable"])
+                          & (hist["fecha_hora"] >= _ahora() - pd.Timedelta(hours=48))].sort_values("fecha_hora"))
+        unidad, nombre = f["unidad"], VARIABLES.get(f["variable"], f["variable"])
+        prev = s[s["fecha_hora"] <= f["fecha_hora"] - pd.Timedelta(hours=24)]
+        cambio = (f"{f['valor'] - prev.iloc[-1]['valor']:+,.1f} {unidad} en 24 h" if len(prev)
+                  else "sin dato de hace 24 h")
+        color = COLOR_ALERTA.get(f["nivel_alerta"], GRIS)
+        umbral = f["umbral_amarillo"] if pd.notna(f["umbral_amarillo"]) else None
+        pct = (f"{f['pct_amarillo']:.0f} % del umbral amarillo ({_num(umbral)} {unidad})"
+               if pd.notna(f["pct_amarillo"]) else "sin umbral de crecida")
+        transmision = "Al día" if f["al_dia"] else "⚠️ Sin datos recientes"
+
+        with st.container(border=True):
+            c1, c2, c3 = st.columns([1.1, 1.3, 3])
+            c1.markdown(
+                f"<div style='font-size:12px;color:{GRIS}'>📌 {f['estacion']} · Río {str(f['rio']).title()}</div>"
+                f"<div style='font-size:30px;font-weight:700;line-height:1.2'>{f['valor']:,.1f} {unidad}</div>"
+                f"<div style='font-size:12px;color:{GRIS}'>{nombre} · {cambio}</div>", unsafe_allow_html=True)
+            c2.markdown(
+                f"<div style='display:inline-block;background:{color};color:{FONDO};border-radius:6px;"
+                f"padding:2px 10px;font-weight:700'>{ETIQUETA_ALERTA.get(f['nivel_alerta'], f['nivel_alerta'])}</div>"
+                f"<div style='font-size:13px;margin-top:6px'>{pct}</div>"
+                f"<div style='font-size:12px;color:{GRIS};margin-top:4px'>Dato de las {f['fecha_hora']:%H:%M} "
+                f"del {f['fecha_hora']:%d/%m} · hace {_hace(f['antiguedad_h'])}<br>{transmision}</div>",
+                unsafe_allow_html=True)
+            if pd.notna(f["pct_amarillo"]):   # barra en el color de la alerta (la de Streamlit es roja siempre)
+                c2.markdown(f"<div style='background:{LINEA};border-radius:4px;height:8px;margin-top:8px'>"
+                            f"<div style='background:{color};width:{min(float(f['pct_amarillo']), 100):.0f}%;"
+                            f"height:8px;border-radius:4px'></div></div>", unsafe_allow_html=True)
+            if len(s) > 1:
+                fig = go.Figure()
+                fig.add_scatter(x=s["fecha_hora"], y=s["valor"], mode="lines", line=dict(color=AZUL, width=2),
+                                fill="tozeroy", fillcolor="rgba(124,198,232,0.15)",
+                                hovertemplate="%{x|%d/%m %H:%M}<br>%{y:,.1f} " + unidad + "<extra></extra>")
+                tope = s["valor"].max()
+                if umbral:
+                    fig.add_hline(y=umbral, line_color=COLOR_UMBRAL["Amarillo"], line_dash="dash",
+                                  annotation_text=f"Amarillo {_num(umbral)}", annotation_position="top left",
+                                  annotation_font_color=COLOR_UMBRAL["Amarillo"])
+                    tope = max(tope, umbral)
+                fig.update_layout(height=140, paper_bgcolor=PANEL, plot_bgcolor=FONDO, showlegend=False,
+                                  margin=dict(l=40, r=10, t=10, b=25), font=dict(color="#E6EDF3", size=11),
+                                  hoverlabel=dict(bgcolor=FONDO))
+                fig.update_xaxes(gridcolor=LINEA, zeroline=False)
+                fig.update_yaxes(gridcolor=LINEA, zeroline=False, range=[0, tope * 1.15])
+                c3.plotly_chart(fig, width="stretch", config={"displayModeBar": False}, key=f"hidro_fija_{cod}")
+                c3.caption("Últimas 48 h")
+            else:
+                c3.caption("Aún no hay suficientes lecturas para la gráfica de 48 h.")
+
+
 def _estado(t):
     t = _a_vista(t)
     alertas = t[t["nivel_alerta"].isin(["AMARILLO", "NARANJA", "ROJO"])]
@@ -199,7 +264,7 @@ def _estado(t):
     con_umbral = t[t["nivel_alerta"] != "SIN_UMBRAL"]
 
     # Tarjetas de resumen, con el mismo lenguaje visual que el aviso de lluvia
-    peor = alertas.iloc[0] if len(alertas) else None
+    peor = alertas.sort_values(["orden", "pct_amarillo"], ascending=[True, False]).iloc[0] if len(alertas) else None
     mas_cerca = con_umbral.dropna(subset=["pct_amarillo"]).sort_values("pct_amarillo", ascending=False)
     tarjetas = [
         ("Estaciones en alerta", f"{len(alertas)} de {t['cod_estacion'].nunique()}",
@@ -226,7 +291,7 @@ def _estado(t):
 
     st.dataframe(pd.DataFrame({
         "Alerta": t["nivel_alerta"].map(ETIQUETA_ALERTA) + np.where(t["estiaje"], " · estiaje", ""),
-        "Estación": t["estacion"], "Río": t["rio"], "Departamento": t["departamento"],
+        "Estación": np.where(t["fija"], "📌 ", "") + t["estacion"], "Río": t["rio"], "Departamento": t["departamento"],
         "Variable": t["variable"].map(VARIABLES), "Último valor": t["valor"], "Unidad": t["unidad"],
         "% del umbral amarillo": t["pct_amarillo"].clip(upper=100),
         "Hora del dato": t["fecha_hora"], "Hace": t["antiguedad_h"].map(_hace),
@@ -382,6 +447,7 @@ def render_monitoreo_hidrologico(cliente_fn=None):
     deptos = sorted(ult["departamento"].dropna().unique())
     defecto = [d for d in deptos if str(d).strip().upper() not in DEPTOS_NO_MARCADOS] or deptos
     sel = c2.multiselect("Departamento", deptos, default=defecto, key="hidro_deptos")
+    _panel_fijas(ult, hist)
     if not sel:
         st.info("Elige al menos un departamento.")
         return
