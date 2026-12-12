@@ -358,7 +358,6 @@ def render_avisos_precipitacion(capas_base=None, zonas=()):
         _tabla_regiones(a, m_dia["mapa"])
         st.divider()
         _lluvia_prevista(a, m_dia, rangos(RANGOS.stat().st_mtime_ns if RANGOS.exists() else None))
-        st.caption(f"Numero total de mapas cargados de este aviso: {len(a['mapas'])}" )
     with col_mapa:
         _mapa(m_dia, zonas, capas_base)
         _leyenda()
