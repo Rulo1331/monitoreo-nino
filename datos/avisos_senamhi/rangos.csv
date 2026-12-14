@@ -54,7 +54,13 @@ aviso,anio,fecha,zona,min_mm,max_mm
 510,2026,2026-12-13,Sierra norte,5,30
 510,2026,2026-12-13,Sierra centro,5,15
 510,2026,2026-12-14,Costa norte,10,70
-510,2026,2026-12-14,Sierra norte,5,30
-510,2026,2026-12-14,Sierra centro,5,15
+515,2026,2026-12-15,Costa norte,10,50
+515,2026,2026-12-15,Sierra norte,10,30
+515,2026,2026-12-16,Costa norte,15,60
+515,2026,2026-12-16,Sierra norte,10,30
+515,2026,2026-12-16,Sierra centro,5,15
+515,2026,2026-12-17,Costa norte,20,90
+515,2026,2026-12-17,Sierra norte,20,60
+515,2026,2026-12-17,Sierra centro,5,15
 
 
