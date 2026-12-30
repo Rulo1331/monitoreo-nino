@@ -86,15 +86,15 @@ aviso,anio,fecha,zona,min_mm,max_mm
 545,2026,2026-12-30,Costa centro,2,8
 545,2026,2026-12-30,Sierra norte,10,70
 545,2026,2026-12-30,Sierra centro,5,35
-545,2026,2026-12-30,Sierra sur,15
+545,2026,2026-12-30,Sierra sur,,15
 545,2026,2026-12-31,Costa norte,10,110
 545,2026,2026-12-31,Sierra norte,10,60
 545,2026,2026-12-31,Sierra centro,5,30
-545,2026,2026-12-31,Sierra sur,15
+545,2026,2026-12-31,Sierra sur,,15
 545,2027,2027-01-01,Costa norte,20,120
 545,2027,2027-01-01,Sierra norte,10,60
 545,2027,2027-01-01,Sierra centro,5,35
-545,2027,2027-01-01,Sierra sur,15
+545,2027,2027-01-01,Sierra sur,,15
 
 
 
